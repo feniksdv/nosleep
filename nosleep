@@ -1,0 +1,479 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+nosleep — держит Mac бодрым: без сна системы, без гашения экрана,
+без заставки и без блокировки, пока нужен.
+
+Режимы:
+  nosleep on [40]          держать бодрым 40 минут (без числа — до `off`)
+  nosleep on 1h30m         то же, в часах/минутах
+  nosleep on --until 19:30 держать до указанного времени
+  nosleep auto             держать бодрым, пока на переднем плане браузер/Гермес
+  nosleep once             один раз «толкнуть» мышь (для cron)
+  nosleep status           что сейчас происходит
+  nosleep off              выключить
+  nosleep install          автозапуск режима auto при входе (LaunchAgent)
+  nosleep uninstall        убрать автозапуск
+
+Как это работает:
+  * caffeinate -dims  — запрещает сон системы/диска и гашение экрана;
+  * раз в 45 секунд курсор сдвигается на 1 пиксель и возвращается назад —
+    это сбрасывает idle-таймер, поэтому заставка (5 мин) и блокировка не срабатывают.
+"""
+
+import argparse
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+APP = "nosleep"
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, "Library", "Application Support", "nosleep")
+STATE = os.path.join(STATE_DIR, "state.json")
+LOG = os.path.join(STATE_DIR, "nosleep.log")
+PIDFILE = os.path.join(STATE_DIR, "pid")
+SELF = os.path.realpath(__file__)
+AGENT_LABEL = "com.feniksdv.nosleep-auto"
+AGENT_PLIST = os.path.join(HOME, "Library", "LaunchAgents", AGENT_LABEL + ".plist")
+UI_LABEL = "com.feniksdv.nosleep-ui"
+UI_PLIST = os.path.join(HOME, "Library", "LaunchAgents", UI_LABEL + ".plist")
+APP_EXE = "/Applications/Nosleep.app/Contents/MacOS/Nosleep"
+OLD_AGENT_LABEL = "com.feniksdv.vk-awake"
+OLD_AGENT_PLIST = os.path.join(HOME, "Library", "LaunchAgents", OLD_AGENT_LABEL + ".plist")
+
+JIGGLE_EVERY = 45          # секунд между «толчками» мыши (заставка — 300 с)
+POLL_EVERY = 5             # как часто проверяем, чем занят пользователь
+DEFAULT_GRACE = 180        # сколько секунд ещё держать после ухода из браузера
+
+WATCH_BUNDLES = {
+    "com.google.Chrome",
+    "com.google.Chrome.beta",
+    "com.google.Chrome.dev",
+    "com.google.Chrome.canary",
+    "com.google.Chrome.forTesting",
+    "com.apple.Safari",
+    "org.mozilla.firefox",
+    "com.microsoft.edgemac",
+    "company.thebrowser.Browser",   # Arc
+    "com.brave.Browser",
+    "com.nousresearch.hermes",
+}
+WATCH_NAME_RE = re.compile(r"(hermes|chrom|browser|браузер)", re.I)
+
+
+# ---------------------------------------------------------------- служебное
+def _ensure_dir():
+    os.makedirs(STATE_DIR, exist_ok=True)
+
+
+def log(msg):
+    _ensure_dir()
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_state():
+    import json
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(d):
+    import json
+    _ensure_dir()
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+
+
+def drop_files():
+    for p in (STATE, PIDFILE):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def running_pid():
+    try:
+        pid = int(open(PIDFILE, encoding="utf-8").read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if alive(pid) else None
+
+
+# ---------------------------------------------------------------- активность
+def frontmost():
+    """(bundle_id, name, pid) приложения на переднем плане."""
+    try:
+        from AppKit import NSWorkspace
+        a = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if a is None:
+            return ("", "", 0)
+        return (a.bundleIdentifier() or "", a.localizedName() or "", int(a.processIdentifier()))
+    except Exception:
+        return ("", "", 0)
+
+
+def user_busy():
+    bid, name, _ = frontmost()
+    if bid in WATCH_BUNDLES:
+        return True, name or bid
+    if name and WATCH_NAME_RE.search(name):
+        return True, name
+    return False, name or bid or "?"
+
+
+def idle_seconds():
+    try:
+        out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True,
+                             timeout=10).stdout
+        m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+        if m:
+            return int(m.group(1)) / 1e9
+    except Exception:
+        pass
+    return None
+
+
+def jiggle():
+    """Сдвигаем курсор на 1 px и возвращаем — сбрасывает idle-таймер."""
+    try:
+        import Quartz
+        p = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        for dx, dy in ((1, 1), (0, 0)):
+            ev = Quartz.CGEventCreateMouseEvent(
+                None, Quartz.kCGEventMouseMoved, (p.x + dx, p.y + dy), 0)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.05)
+        return True
+    except Exception as e:
+        log("ошибка jiggle: %r" % (e,))
+        return False
+
+
+CURRENT_CAF = {"p": None}
+
+
+def start_caffeinate():
+    # -w <наш pid>: caffeinate умрёт вместе с демоном, даже если демон убьют грубо
+    try:
+        return subprocess.Popen(["/usr/bin/caffeinate", "-dims", "-w", str(os.getpid())],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log("не смог запустить caffeinate: %r" % (e,))
+        return None
+
+
+def stop_proc(p):
+    if p is None:
+        return
+    try:
+        p.terminate()
+        p.wait(timeout=5)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- демон
+def daemon(mode, deadline, grace):
+    _ensure_dir()
+    with open(PIDFILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+
+    def bye(*_a):
+        stop_proc(CURRENT_CAF["p"])
+        CURRENT_CAF["p"] = None
+        drop_files()
+        log("остановлен (mode=%s)" % mode)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+
+    state = {"mode": mode, "pid": os.getpid(), "deadline": deadline,
+             "grace": grace, "started": time.time(), "active": False, "app": ""}
+    write_state(state)
+    log("запущен: mode=%s deadline=%s grace=%s" % (mode, deadline, grace))
+
+    caf = None
+    last_jiggle = 0.0
+    last_active = 0.0
+    shown = None
+
+    while True:
+        now = time.time()
+
+        if mode == "hold":
+            active, app = True, "режим on"
+            if deadline and now >= deadline:
+                log("время вышло — выключаюсь")
+                bye()
+        else:  # auto
+            busy, app = user_busy()
+            if busy:
+                last_active = now
+            active = busy or (now - last_active) < grace
+            if not active:
+                last_jiggle = 0.0
+
+        if active:
+            if caf is None or caf.poll() is not None:
+                caf = start_caffeinate()
+                CURRENT_CAF["p"] = caf
+                log("держим бодрым (caffeinate pid=%s)" % (caf.pid if caf else "?"))
+            if now - last_jiggle >= JIGGLE_EVERY:
+                if jiggle():
+                    last_jiggle = now
+        else:
+            if caf is not None and caf.poll() is None:
+                stop_proc(caf)
+                caf = None
+                log("отдыхаем: спящий режим разрешён")
+
+        if shown != active:
+            shown = active
+            state.update({"active": active, "app": app, "changed": now})
+            write_state(state)
+
+        time.sleep(POLL_EVERY)
+
+
+# ---------------------------------------------------------------- команды
+def parse_when(spec, until):
+    now = time.time()
+    if until:
+        m = re.match(r"^(\d{1,2}):(\d{2})$", until.strip())
+        if not m:
+            sys.exit("не понял время: %s (нужно вида 19:30)" % until)
+        h, mi = int(m.group(1)), int(m.group(2))
+        t = time.localtime()
+        target = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, mi, 0, 0, 0, -1))
+        if target <= now:
+            target += 86400   # уже прошло — значит завтра
+        return target
+
+    if not spec:
+        return 0
+    total = 0
+    for num, unit in re.findall(r"(\d+(?:[.,]\d+)?)\s*([smhчм]?)", spec):
+        num = float(num.replace(",", "."))
+        total += {"s": num, "": num * 60, "m": num * 60,
+                  "h": num * 3600, "ч": num * 3600, "м": num * 60}[unit.lower()]
+    if total <= 0:
+        sys.exit("не понял длительность: %s" % spec)
+    return now + total
+
+
+def spawn(mode, deadline, grace, kill_first=True):
+    if kill_first:
+        cmd_stop(quiet=True)
+    _ensure_dir()
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write("\n--- %s ---\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    p = subprocess.Popen([SELF, "_daemon", mode, str(deadline), str(grace)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    for _ in range(30):
+        time.sleep(0.1)
+        if running_pid():
+            return p.pid
+    return None
+
+
+def cmd_stop(quiet=False):
+    pid = running_pid()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(30):
+            if not alive(pid):
+                break
+            time.sleep(0.1)
+        if not quiet:
+            print("выключено")
+    elif not quiet:
+        print("и так не работает")
+    drop_files()
+    subprocess.run(["pkill", "-f", "caffeinate -dims"], capture_output=True)
+
+
+def hum(spec):
+    s = (spec or "").strip()
+    return s + " мин" if re.fullmatch(r"\d+([.,]\d+)?", s) else s
+
+
+def fmt_left(deadline):
+    if not deadline:
+        return "без ограничения"
+    left = int(deadline - time.time())
+    if left <= 0:
+        return "истекло"
+    return "%d ч %02d мин" % (left // 3600, (left % 3600) // 60) if left >= 3600 \
+        else "%d мин" % max(1, left // 60)
+
+
+def cmd_status():
+    pid = running_pid()
+    st = read_state() or {}
+    print("nosleep: %s" % ("РАБОТАЕТ (pid %s)" % pid if pid else "выключен"))
+    if pid:
+        print("  режим:    %s" % st.get("mode", "?"))
+        if st.get("mode") == "hold":
+            print("  осталось: %s" % fmt_left(st.get("deadline") or 0))
+        else:
+            busy, app = user_busy()
+            print("  сейчас:   %s (%s)" % ("пользователь в браузере — держим" if st.get("active")
+                                           else "браузера нет — отдыхаем", app))
+    a = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+    caf = [l.strip() for l in a.splitlines() if "caffeinate" in l]
+    pids = sorted({m.group(1) for m in (re.search(r"pid (\d+)\(", l) for l in caf) if m})
+    print("  caffeinate: %s" % ("есть (%d шт., pid %s)" % (len(pids), ", ".join(pids))
+                               if pids else "нет"))
+    for l in caf:
+        print("             " + l)
+    idle = idle_seconds()
+    print("  idle:     %s" % ("%.0f c" % idle if idle is not None else "?"))
+    ss = subprocess.run(["defaults", "-currentHost", "read", "com.apple.screensaver", "idleTime"],
+                        capture_output=True, text=True).stdout.strip()
+    print("  заставка: %s" % (("%s c бездействия" % ss) if ss.strip().isdigit() else "?"))
+    live = subprocess.run(["pmset", "-g", "live"], capture_output=True, text=True).stdout
+    for key in ("sleep", "displaysleep"):
+        m = re.search(r"^\s*%s\s+(\d+)" % key, live, re.M)
+        if m:
+            v = int(m.group(1))
+            print("  %-12s %s" % (key + ":", "никогда" if v == 0 else "%d мин" % v))
+    print("  автозапуск: %s" % ("включён" if (os.path.exists(AGENT_PLIST) or os.path.exists(UI_PLIST)) else "нет"))
+
+
+def cmd_install():
+    _ensure_dir()
+    if not os.path.exists(APP_EXE):
+        sys.exit("нет приложения %s — собери: ~/work/ii/nosleep/app/build.sh" % APP_EXE)
+    plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>--login</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict>
+</plist>
+""" % (UI_LABEL, APP_EXE, LOG, LOG)
+    open(UI_PLIST, "w", encoding="utf-8").write(plist)
+
+    # старые агенты больше не нужны: auto запускает само приложение
+    for old in (OLD_AGENT_PLIST, AGENT_PLIST):
+        if os.path.exists(old):
+            subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (
+                os.getuid(), OLD_AGENT_LABEL if old == OLD_AGENT_PLIST else AGENT_LABEL)],
+                capture_output=True)
+            os.unlink(old)
+
+    uid = os.getuid()
+    if subprocess.run(["launchctl", "print", "gui/%d/%s" % (uid, UI_LABEL)],
+                      capture_output=True).returncode != 0:
+        subprocess.run(["launchctl", "bootstrap", "gui/%d" % uid, UI_PLIST], capture_output=True)
+    print("автозапуск включён: приложение %s стартует при входе" % APP_EXE)
+
+
+def cmd_uninstall():
+    uid = os.getuid()
+    removed = False
+    for label, path in ((UI_LABEL, UI_PLIST), (AGENT_LABEL, AGENT_PLIST)):
+        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (uid, label)], capture_output=True)
+        try:
+            os.unlink(path)
+            removed = True
+        except OSError:
+            pass
+    print("автозапуск выключен" if removed else "автозапуск и не был включён")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="nosleep", add_help=True,
+                                 description="Не даёт Mac уйти в сон, погасить экран, "
+                                             "включить заставку или заблокироваться.")
+    sub = ap.add_subparsers(dest="cmd")
+    p_on = sub.add_parser("on", help="держать бодрым (по умолчанию — до off)")
+    p_on.add_argument("duration", nargs="?", default="", help="30 / 1h30m / 90s")
+    p_on.add_argument("--until", default=None, help="до времени ЧЧ:ММ")
+    p_auto = sub.add_parser("auto", help="держать бодрым, пока открыт браузер/Гермес")
+    p_auto.add_argument("--grace", type=int, default=DEFAULT_GRACE,
+                        help="сколько секунд держать после ухода из браузера (по умолчанию 180)")
+    sub.add_parser("off", help="выключить")
+    sub.add_parser("status", help="показать состояние")
+    sub.add_parser("once", help="один раз толкнуть мышь")
+    sub.add_parser("install", help="включить автозапуск режима auto")
+    sub.add_parser("uninstall", help="выключить автозапуск")
+    p_d = sub.add_parser("_daemon")
+    p_d.add_argument("mode")
+    p_d.add_argument("deadline", type=float)
+    p_d.add_argument("grace", type=int)
+
+    args = ap.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "on":
+        deadline = parse_when(args.duration, args.until)
+        pid = spawn("hold", deadline, 0)
+        if not pid:
+            sys.exit("не удалось запустить демон — смотри лог: %s" % LOG)
+        if args.until:
+            print("держим бодрым до %s (pid %s)" % (args.until, pid))
+        elif deadline:
+            print("держим бодрым %s (pid %s), остановится через %s"
+            % (hum(args.duration), pid, fmt_left(deadline)))
+        else:
+            print("держим бодрым до команды `nosleep off` (pid %s)" % pid)
+    elif cmd == "auto":
+        pid = spawn("auto", 0, args.grace)
+        print("режим auto включён (pid %s): держу бодрым, пока на переднем плане "
+              "браузер или Гермес, и ещё %d c после" % (pid, args.grace))
+    elif cmd == "off":
+        cmd_stop()
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "once":
+        print("толкнул мышь: %s" % ("ок" if jiggle() else "не вышло"))
+    elif cmd == "install":
+        cmd_install()
+    elif cmd == "uninstall":
+        cmd_uninstall()
+    elif cmd == "_daemon":
+        daemon(args.mode, args.deadline, args.grace)
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()
